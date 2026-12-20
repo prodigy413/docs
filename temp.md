@@ -676,3 +676,239 @@ output "test_paths" {
 }
 ```
 
+```
+lambda_function.py
+import json
+import time
+
+
+def handler(event, context):
+    time.sleep(0.1)
+    return {
+        "statusCode": 200,
+        "headers": {"Content-Type": "application/json"},
+        "body": json.dumps({"resultCode": 0}),
+    }
+
+
+
+
+
+variable "integration_timeout_milliseconds" {
+  type    = number
+  default = 29000 # 30000 error
+}
+
+data "archive_file" "lambda" {
+  type        = "zip"
+  source_file = "${path.module}/lambda_function.py"
+  output_path = "${path.module}/.lambda.zip"
+}
+
+resource "aws_iam_role" "lambda" {
+  name_prefix = "apigateway-throttle-test-"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { Service = "lambda.amazonaws.com" }
+    }]
+  })
+}
+
+resource "aws_lambda_function" "test" {
+  function_name = aws_iam_role.lambda.name
+  role          = aws_iam_role.lambda.arn
+  filename      = data.archive_file.lambda.output_path
+  code_sha256   = data.archive_file.lambda.output_base64sha256
+  runtime       = "python3.13"
+  handler       = "lambda_function.handler"
+  timeout       = 20
+}
+
+locals {
+  endpoint_methods = {
+    "unlimited/ANY" = { endpoint = "unlimited", method = "ANY" }
+    "limited/GET"   = { endpoint = "limited", method = "GET" }
+    "limited/POST"  = { endpoint = "limited", method = "POST" }
+  }
+}
+
+resource "aws_api_gateway_rest_api" "test" {
+  name = "apigateway-throttle-test"
+
+  endpoint_configuration {
+    types = ["REGIONAL"]
+  }
+}
+
+resource "aws_api_gateway_resource" "id" {
+  rest_api_id = aws_api_gateway_rest_api.test.id
+  parent_id   = aws_api_gateway_rest_api.test.root_resource_id
+  path_part   = "{id}"
+}
+
+resource "aws_api_gateway_resource" "path1" {
+  rest_api_id = aws_api_gateway_rest_api.test.id
+  parent_id   = aws_api_gateway_resource.id.id
+  path_part   = "{path1}"
+}
+
+resource "aws_api_gateway_resource" "path2" {
+  rest_api_id = aws_api_gateway_rest_api.test.id
+  parent_id   = aws_api_gateway_resource.path1.id
+  path_part   = "{path2}"
+}
+
+resource "aws_api_gateway_resource" "endpoint" {
+  for_each = toset(["limited", "unlimited"])
+
+  rest_api_id = aws_api_gateway_rest_api.test.id
+  parent_id   = aws_api_gateway_resource.path2.id
+  path_part   = each.key
+}
+
+resource "aws_api_gateway_method" "endpoint" {
+  for_each = local.endpoint_methods
+
+  rest_api_id   = aws_api_gateway_rest_api.test.id
+  resource_id   = aws_api_gateway_resource.endpoint[each.value.endpoint].id
+  http_method   = each.value.method
+  authorization = "NONE"
+}
+
+resource "aws_api_gateway_integration" "lambda" {
+  for_each = aws_api_gateway_method.endpoint
+
+  rest_api_id             = aws_api_gateway_rest_api.test.id
+  resource_id             = each.value.resource_id
+  http_method             = each.value.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = aws_lambda_function.test.invoke_arn
+  timeout_milliseconds    = var.integration_timeout_milliseconds
+}
+
+resource "aws_api_gateway_gateway_response" "throttled" {
+  rest_api_id   = aws_api_gateway_rest_api.test.id
+  response_type = "THROTTLED"
+  status_code   = "200"
+
+  response_parameters = {
+    "gatewayresponse.header.Content-Type" = "'application/json'"
+  }
+
+  response_templates = {
+    "application/json" = jsonencode({ resultCode = 3300 })
+  }
+}
+
+resource "aws_api_gateway_deployment" "test" {
+  rest_api_id = aws_api_gateway_rest_api.test.id
+
+  triggers = {
+    redeployment = sha1(jsonencode([
+      aws_api_gateway_resource.endpoint,
+      aws_api_gateway_method.endpoint,
+      aws_api_gateway_integration.lambda,
+      aws_api_gateway_gateway_response.throttled,
+    ]))
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_api_gateway_stage" "test" {
+  rest_api_id   = aws_api_gateway_rest_api.test.id
+  deployment_id = aws_api_gateway_deployment.test.id
+  stage_name    = "test"
+}
+
+resource "aws_api_gateway_method_settings" "limited" {
+  for_each = { for k, v in local.endpoint_methods : k => v if v.endpoint == "limited" }
+
+  rest_api_id = aws_api_gateway_rest_api.test.id
+  stage_name  = aws_api_gateway_stage.test.stage_name
+  method_path = "${replace(aws_api_gateway_resource.endpoint["limited"].path, "/", "~1")}/${each.value.method}"
+
+  settings {
+    throttling_burst_limit = 4
+    throttling_rate_limit  = 0.4
+  }
+}
+
+resource "aws_lambda_permission" "api_gateway" {
+  statement_id  = "AllowRestApiInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.test.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.test.execution_arn}/${aws_api_gateway_stage.test.stage_name}/*/*"
+}
+
+output "api_url" {
+  value = aws_api_gateway_stage.test.invoke_url
+}
+
+
+
+
+
+# API Gateway 流量制限テスト
+
+Regional REST API（東京リージョン）とLambdaを使用する構成です。
+
+| パス | バースト上限 | レート上限 |
+| --- | ---: | ---: |
+| `/{id}/{path1}/{path2}/limited` | 4 | 0.4 RPS |
+| `/{id}/{path1}/{path2}/unlimited` | AWS標準 | AWS標準 |
+
+どちらのパスも `ANY` メソッドに対応します。Lambdaは10秒待機した後、HTTP 200と `{"resultCode":0}` を返します。API Gatewayの流量制限に達した場合は `THROTTLED` の Gateway Response により、HTTP 200と `{"resultCode":3300}` を返します。
+
+API Gatewayの制限はトークンバケット方式です。バースト上限4のトークンは1秒に0.4個の割合で補充されるため、厳密な同時処理上限4とは異なります。`THROTTLED` の Gateway Response はREST API全体に適用されます。
+
+## 作成
+
+```bash
+terraform init
+terraform plan
+terraform apply
+```
+
+統合タイムアウトは30秒です。REST APIの標準クォータは29秒のため、対象AWSアカウントとリージョンで30秒以上のクォータが必要です。29秒で検証する場合は以下のコマンドを使用できます。
+
+```bash
+terraform apply -var='integration_timeout_milliseconds=29000'
+```
+
+## 検証
+
+API URLにはステージ名 `test` が含まれます。
+
+```bash
+BASE=$(terraform output -raw api_url)
+
+for i in {1..6}; do
+  curl -sS -w " HTTP %{http_code} (${i}: %{time_total}s)\n" \
+    "${BASE%/}/${i}/test/test/limited" &
+done
+wait
+
+for i in {1..6}; do
+  curl -sS -w " HTTP %{http_code} (${i}: %{time_total}s)\n" \
+    "${BASE%/}/${i}/test/test/unlimited" &
+done
+wait
+```
+
+`limited` では流量制限時に `resultCode: 3300` がすぐに返り、受け付けたリクエストは約10秒後に `resultCode: 0` が返ります。`unlimited` では通常すべてのリクエストが約10秒後に `resultCode: 0` を返します。
+
+## 削除
+
+```bash
+terraform destroy
+```
+
+```
